@@ -140,9 +140,17 @@ CREATE TABLE IF NOT EXISTS callbacks (
 
 app = FastAPI(title="SmartLife Engine")
 pool: asyncpg.Pool = None
-ses = boto3.client("sesv2", region_name=AWS_REGION,
-                   aws_access_key_id=ENV.get("AWS_ACCESS_KEY_ID"),
-                   aws_secret_access_key=ENV.get("AWS_SECRET_ACCESS_KEY"))
+ses = None
+
+
+def get_ses_client():
+    """Resolve AWS credentials only when an SES delivery is requested."""
+    global ses
+    if ses is None:
+        ses = boto3.client("sesv2", region_name=AWS_REGION,
+                           aws_access_key_id=ENV.get("AWS_ACCESS_KEY_ID"),
+                           aws_secret_access_key=ENV.get("AWS_SECRET_ACCESS_KEY"))
+    return ses
 
 
 # ---------------------------------------------------------------- helpers
@@ -292,7 +300,7 @@ def send_email_raw(to, subject, html=None, text=None):
         content["Html"] = {"Data": html}
     if text:
         content["Text"] = {"Data": text}
-    r = ses.send_email(
+    r = get_ses_client().send_email(
         FromEmailAddress=EMAIL_FROM,
         Destination={"ToAddresses": [to]},
         ConfigurationSetName=SES_CONFIG_SET,
