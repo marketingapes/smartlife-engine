@@ -8,8 +8,11 @@ channels, and a portal-first Postgres schema (this DB is the future FBS portal b
 """
 import asyncio
 import json
+import logging
 import os
 import secrets
+from contextlib import asynccontextmanager
+from contextlib import suppress as suppress_exception
 from datetime import datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 
@@ -21,10 +24,11 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import phonenumbers
 from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.responses import JSONResponse
 
 # ---------------------------------------------------------------- config
 ENV = os.environ
-DATABASE_URL = ENV["DATABASE_URL"]
+DATABASE_URL = ENV.get("DATABASE_URL")
 WEBHOOK_TOKEN = ENV.get("WEBHOOK_TOKEN", "")
 OUTREACH_ENABLED = ENV.get("OUTREACH_ENABLED", "").lower() == "true"
 
@@ -139,8 +143,72 @@ CREATE TABLE IF NOT EXISTS callbacks (
 );
 """
 
-app = FastAPI(title="SmartLife Engine")
+logger = logging.getLogger(__name__)
 pool: asyncpg.Pool = None
+
+
+async def initialize_database():
+    global pool
+    if not DATABASE_URL:
+        logger.error("DATABASE_URL is required")
+        return
+    delay = 1
+    while True:
+        candidate = None
+        try:
+            candidate = await asyncpg.create_pool(
+                DATABASE_URL, min_size=1, max_size=5, timeout=5
+            )
+            await candidate.execute(SCHEMA, timeout=10)
+            pool = candidate
+            candidate = None
+            break
+        except (OSError, asyncio.TimeoutError, asyncpg.PostgresError, ValueError) as error:
+            logger.warning("Postgres initialization failed (%s). Retrying in %s seconds.",
+                           type(error).__name__, delay)
+        finally:
+            if candidate is not None:
+                candidate.terminate()
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30)
+
+    if OUTREACH_ENABLED:
+        await scheduler_loop()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    global pool
+    database_task = asyncio.create_task(initialize_database())
+    try:
+        yield
+    finally:
+        database_task.cancel()
+        try:
+            with suppress_exception(asyncio.CancelledError):
+                await database_task
+        finally:
+            if pool is not None:
+                try:
+                    await asyncio.wait_for(pool.close(), timeout=5)
+                finally:
+                    pool = None
+
+
+app = FastAPI(title="SmartLife Engine", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_database(request, call_next):
+    if pool is None and request.url.path not in {"/health", "/live"}:
+        return JSONResponse(status_code=503, content={"error": "database_unavailable"})
+    return await call_next(request)
+
+
+@app.get("/live")
+async def live():
+    return {"ok": True}
+
 ses = boto3.client("sesv2", region_name=AWS_REGION,
                    aws_access_key_id=ENV.get("AWS_ACCESS_KEY_ID"),
                    aws_secret_access_key=ENV.get("AWS_SECRET_ACCESS_KEY"))
@@ -410,17 +478,14 @@ async def alert_team(subject, body, lead_id=None):
 
 
 # ---------------------------------------------------------------- lifecycle
-@app.on_event("startup")
-async def startup():
-    global pool
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
-    await pool.execute(SCHEMA)
-    if OUTREACH_ENABLED:
-        asyncio.create_task(scheduler_loop())
-
-
 @app.get("/health")
 async def health():
+    try:
+        ready = pool is not None and await asyncio.wait_for(pool.fetchval("SELECT 1"), timeout=2) == 1
+    except (OSError, asyncio.TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError):
+        ready = False
+    if not ready:
+        return JSONResponse(status_code=503, content={"ok": False, "database": False})
     return {"ok": True, "outreach_enabled": OUTREACH_ENABLED,
             "vapi_enabled": VAPI_ENABLED, "calltools": bool(CALLTOOLS_KEY),
             "voicemail_on_final": VOICEMAIL_ON_FINAL,
