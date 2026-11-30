@@ -134,9 +134,17 @@ CREATE TABLE IF NOT EXISTS callbacks (
 
 app = FastAPI(title="SmartLife Engine")
 pool: asyncpg.Pool = None
-ses = boto3.client("sesv2", region_name=AWS_REGION,
-                   aws_access_key_id=ENV.get("AWS_ACCESS_KEY_ID"),
-                   aws_secret_access_key=ENV.get("AWS_SECRET_ACCESS_KEY"))
+ses = None
+
+
+def get_ses_client():
+    """Resolve AWS credentials only when an SES delivery is requested."""
+    global ses
+    if ses is None:
+        ses = boto3.client("sesv2", region_name=AWS_REGION,
+                           aws_access_key_id=ENV.get("AWS_ACCESS_KEY_ID"),
+                           aws_secret_access_key=ENV.get("AWS_SECRET_ACCESS_KEY"))
+    return ses
 
 
 # ---------------------------------------------------------------- helpers
@@ -234,7 +242,7 @@ async def send_sms(to, body):
 
 
 def send_templated_email(to, template, first_name, unsub_token):
-    return ses.send_email(
+    return get_ses_client().send_email(
         FromEmailAddress=EMAIL_FROM,
         Destination={"ToAddresses": [to]},
         ConfigurationSetName=SES_CONFIG_SET,
@@ -333,7 +341,7 @@ async def alert_team(subject, body, lead_id=None):
             pass
     for e in TEAM_ALERT_EMAIL:
         try:
-            ses.send_email(FromEmailAddress=EMAIL_FROM, Destination={"ToAddresses": [e]},
+            get_ses_client().send_email(FromEmailAddress=EMAIL_FROM, Destination={"ToAddresses": [e]},
                            Content={"Simple": {"Subject": {"Data": subject},
                                     "Body": {"Text": {"Data": body}}}})
         except Exception:
